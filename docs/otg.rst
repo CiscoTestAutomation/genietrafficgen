@@ -849,3 +849,79 @@ an explanation rather than falling back to a controller that is not there.
 ``send_arp()``, ``send_ns()``, ``start_all_protocols()`` and
 ``create_genie_statistics_view()`` are overridden directly when a backend
 drives them differently.
+
+TRex Stateless
+---------------
+
+Set the testbed's device to ``os: otg`` and ``platform: trex`` to use the
+TRex STL Python client directly. Start TRex in stateless mode and make the
+matching official TRex client's ``automation/trex_control_plane/interactive``
+directory and its dependencies available to the pyATS Python interpreter.
+The client uses TRex's STL command port (4501) and asynchronous event port
+(4500). Both can be overridden in the connection.
+
+.. code-block:: yaml
+
+    devices:
+        trex:
+            type: tgn
+            os: otg
+            platform: trex
+            connections:
+                tgn:
+                    class: genie.trafficgen.TrafficGen
+                    ip: 192.0.2.100
+                    port: 4501
+                    async_port: 4500
+    topology:
+        trex:
+            interfaces:
+                port1:
+                    type: ethernet
+                    location: '0'
+                port2:
+                    type: ethernet
+                    location: '1'
+
+Port locations are STL port indexes. Build a native OTG configuration with
+port-bound flows that have one Tx and one Rx port and explicit Ethernet source
+and destination MAC addresses. The destination MAC is the next hop's MAC on a
+routed link. Fixed Ethernet, VLAN, IPv4, IPv6, UDP, TCP and custom-byte headers,
+fixed frame sizes, continuous and fixed-packet transmission, and flow and port
+metrics are supported. Enable metrics on each flow whose counters you need.
+For example, the following adds and starts a fixed IPv4 burst using ports
+populated from the testbed.
+
+.. code-block:: python
+
+    from pyats.topology import loader
+
+    tgn = loader.load('testbed.yaml').devices['trex'].instantiate(via='tgn')
+    tgn.connect()
+    try:
+        config = tgn.config
+        flow = config.flows.add(name='udp-burst')
+        flow.tx_rx.port.tx_name = 'port1'
+        flow.tx_rx.port.rx_names = ['port2']
+        ethernet = flow.packet.ethernet()[-1]
+        ethernet.src.value = '02:00:00:00:01:01'
+        ethernet.dst.value = '02:00:00:00:01:02'
+        ipv4 = flow.packet.ipv4()[-1]
+        ipv4.src.value = '198.51.100.1'
+        ipv4.dst.value = '203.0.113.1'
+        flow.packet.udp()
+        flow.size.fixed = 128
+        flow.rate.pps = 1000
+        flow.duration.fixed_packets.packets = 1000
+        flow.metrics.enable = True
+        tgn.set_config(config)
+        tgn.start_traffic()
+        # Poll get_metrics() for frames_tx and transmit state before testing loss.
+    finally:
+        tgn.disconnect()
+
+Configure BGP and neighbor resolution independently on routed setups that use
+BIRD. This backend handles STL data-plane flows. It rejects OTG emulated
+devices, protocol control, and unsupported packet patterns. Port acquisition
+does not force ownership, and cleanup removes only the profiles created by the
+connection.
