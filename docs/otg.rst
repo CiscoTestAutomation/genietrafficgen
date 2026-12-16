@@ -883,12 +883,23 @@ The client uses TRex's STL command port (4501) and asynchronous event port
                     type: ethernet
                     location: '1'
 
-Port locations are STL port indexes. Build a native OTG configuration with
-port-bound flows that have one Tx and one Rx port and explicit Ethernet source
-and destination MAC addresses. The destination MAC is the next hop's MAC on a
-routed link. Fixed Ethernet, VLAN, IPv4, IPv6, UDP, TCP and custom-byte headers,
-fixed frame sizes, continuous and fixed-packet transmission, and flow and port
-metrics are supported. Enable metrics on each flow whose counters you need.
+Port locations are STL port indexes. Ports without a location use the
+remaining STL ports in order. A port-bound flow needs one Tx port. Supply
+one Rx port and enable metrics to collect per-flow receive counters. For
+routed traffic, set the Ethernet destination to the next-hop MAC or configure
+the next hop on the STL port.
+
+The backend builds Ethernet, VLAN, IPv4, IPv6, UDP, TCP, GRE, VXLAN, ARP,
+ICMP echo, ICMPv6 echo and custom byte headers. Supported fields accept
+fixed values, lists, increments and decrements. IPv6 address counters stay
+within their starting /64. Counters up to 32 bits can cross the field boundary
+once per sequence. MAC counters that cross a field boundary support up to
+65,535 values. Frame sizes may be fixed, incrementing or random. A variable
+frame size supplies the IPv4, IPv6 and UDP length fields.
+ICMPv4 and GRE checksum generation uses the initial frame. Use fixed data in
+the checksummed portion of these headers when a valid checksum is required.
+Transmission may be continuous, a fixed packet count, or a sequence of
+bursts with the interval specified in microseconds or nanoseconds.
 For example, the following adds and starts a fixed IPv4 burst using ports
 populated from the testbed.
 
@@ -916,12 +927,36 @@ populated from the testbed.
         flow.metrics.enable = True
         tgn.set_config(config)
         tgn.start_traffic()
-        # Poll get_metrics() for frames_tx and transmit state before testing loss.
+        tgn.wait_on_traffic(timeout=30)
     finally:
         tgn.disconnect()
 
+Use ``set_state()`` with the OTG ``traffic.flow_transmit`` state to start, stop,
+pause, or resume named flows. STL can pause and resume continuous flows.
+``wait_on_traffic()`` waits for the flows on the selected transmit ports, or
+on every configured port by default. It accepts OTG port names and STL indexes.
+
+Configure captures under ``captures`` with the relevant ``port_names`` and any
+Ethernet, VLAN, IPv4 or IPv6 filters. ``start_capture()``, ``stop_capture()`` and
+``save_capture()`` operate on the named ports. TRex captures up to 1,000 frames
+per port. Use PCAP and, optionally, a per-frame snapshot length.
+
+Use the OTG ``port.link`` state to change a port's link. On a virtual TRex
+server whose STL driver cannot change a link, configure a separate pyATS
+management device for the Linux host and add the following under the TRex
+connection. The management session must be able to run ``ip link`` with
+administrative privileges.
+
+.. code-block:: yaml
+
+    link_control:
+        device: trex-host
+        via: cli
+        interfaces:
+            '0': eth1
+            '1': eth2
+
 Configure BGP and neighbor resolution independently on routed setups that use
-BIRD. This backend handles STL data-plane flows. It rejects OTG emulated
-devices, protocol control, and unsupported packet patterns. Port acquisition
-does not force ownership, and cleanup removes only the profiles created by the
-connection.
+BIRD. The TRex backend handles STL data-plane flows. Port acquisition uses
+existing ownership rules, and cleanup restores changed links and removes the
+profiles and captures created by the connection.

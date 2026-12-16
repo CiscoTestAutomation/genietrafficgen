@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from importlib import import_module
 from uuid import uuid4
@@ -11,6 +12,7 @@ import snappi
 
 from genie.harness.exceptions import GenieTgnError
 
+from .capture import Captures, capture_options
 from .packet import build_stream
 
 log = logging.getLogger(__name__)
@@ -21,14 +23,14 @@ class Flow:
     name: str
     profile: str
     tx_name: str
-    rx_name: str
+    rx_name: str | None
     pg_id: int | None
 
 
 class TrexStlApi(snappi.Api):
     """A Snappi-shaped client for a running TRex STL server."""
 
-    def __init__(self, host, port, async_port, timeout):
+    def __init__(self, host, port, async_port, timeout, linux_links=None):
         super().__init__()
         try:
             self.stl = import_module('trex.stl.api')
@@ -47,6 +49,10 @@ class TrexStlApi(snappi.Api):
         self._flows = {}
         self._owned_ports = set()
         self._profiles = set()
+        self._captures = Captures(self.client)
+        self._linux_links = linux_links
+        self._initial_links = {}
+        self._link_timeout = float(timeout)
         try:
             self.client.connect()
         except self.stl.TRexError as err:
@@ -65,34 +71,58 @@ class TrexStlApi(snappi.Api):
 
     def _release_ports(self, ports):
         if ports:
+            self._restore_links(ports)
             self.client.release(ports=sorted(ports))
             self._owned_ports.difference_update(ports)
 
     def close(self):
         """Remove this session's streams and release its ports."""
         try:
-            active = self._profiles & self._profiles_in_state('active')
-            if active:
-                self.client.stop(ports=sorted(active))
-            self._remove_profiles(self._profiles.copy())
+            try:
+                self._captures.close()
+            finally:
+                active = self._profiles & self._profiles_in_state('active')
+                if active:
+                    self.client.stop(ports=sorted(active))
+                self._remove_profiles(self._profiles.copy())
         finally:
-            # Never stop streams outside the OTG profiles at disconnect.
-            self.client.disconnect(stop_traffic=False, release_ports=True)
+            try:
+                self._restore_links()
+            finally:
+                try:
+                    if self._linux_links:
+                        self._linux_links.close()
+                finally:
+                    # Never stop streams outside the OTG profiles at disconnect.
+                    self.client.disconnect(stop_traffic=False, release_ports=True)
 
     def _port_map(self, config):
         ports = {}
         available = set(self.client.get_all_ports())
-        for port in config.get('ports', []):
+        entries = config.get('ports', [])
+        names = [port['name'] for port in entries]
+        if len(set(names)) != len(names):
+            raise GenieTgnError('TRex OTG port names must be unique')
+        for port in entries:
             location = port.get('location', '')
+            if not location:
+                continue
             if not str(location).isdigit():
                 raise GenieTgnError('TRex port {} requires a numeric location'.format(port['name']))
             port_id = int(location)
             if port_id not in available:
                 raise GenieTgnError('TRex STL port {} is not available'.format(port_id))
-            if port['name'] in ports or port_id in ports.values():
-                raise GenieTgnError('TRex OTG port names and locations must be unique')
+            if port_id in ports.values():
+                raise GenieTgnError('TRex OTG port locations must be unique')
             ports[port['name']] = port_id
-        return ports
+        remaining = iter(sorted(available.difference(ports.values())))
+        for name in names:
+            if name not in ports:
+                port_id = next(remaining, None)
+                if port_id is None:
+                    raise GenieTgnError('No STL port is available for {}'.format(name))
+                ports[name] = port_id
+        return {name: ports[name] for name in names}
 
     @staticmethod
     def _endpoints(flow, ports):
@@ -102,11 +132,12 @@ class TrexStlApi(snappi.Api):
         port = tx_rx['port']
         tx = port['tx_name']
         rx = port.get('rx_names') or ([port['rx_name']] if port.get('rx_name') else [])
-        if tx not in ports or len(rx) != 1 or rx[0] not in ports:
+        if (tx not in ports or len(rx) > 1 or (rx and rx[0] not in ports)
+                or (not rx and flow.get('metrics', {}).get('enable'))):
             raise GenieTgnError(
-                'TRex flow {} needs one configured Tx and one configured Rx port'.format(flow['name'])
+                'TRex flow {} needs a configured Tx and, for metrics, one configured Rx port'.format(flow['name'])
             )
-        return tx, rx[0]
+        return tx, rx[0] if rx else None
 
     def _build_flows(self, config, ports):
         flows = {}
@@ -141,13 +172,17 @@ class TrexStlApi(snappi.Api):
     def set_config(self, config):
         """Validate the full configuration before acquiring ports or staging streams."""
         data = config.serialize(config.DICT)
-        unsupported = sorted(key for key, value in data.items() if value and key not in ('ports', 'flows'))
+        unsupported = sorted(key for key, value in data.items()
+                             if value and key not in ('ports', 'flows', 'captures'))
         if unsupported:
             raise GenieTgnError('Unsupported TRex OTG configuration sections: {}'.format(', '.join(unsupported)))
         ports = self._port_map(data)
+        captures = capture_options(data.get('captures', []), ports)
         flows, streams = self._build_flows(data, ports)
         if self._profiles & self._profiles_in_state('active'):
             raise GenieTgnError('Stop the existing TRex flows before replacing the OTG configuration')
+        if self._captures.active:
+            raise GenieTgnError('Stop the existing TRex captures before replacing the OTG configuration')
 
         old_profiles = self._profiles.copy()
         previous_ports = self._owned_ports.copy()
@@ -166,6 +201,9 @@ class TrexStlApi(snappi.Api):
         self._config = self.config().deserialize(data)
         self._ports = ports
         self._flows = flows
+        self._captures.options = captures
+        self._captures.records.clear()
+        self._captures.started.clear()
         try:
             self._remove_profiles(old_profiles)
             self._release_ports(previous_ports - set(ports.values()))
@@ -195,25 +233,130 @@ class TrexStlApi(snappi.Api):
         return list(dict.fromkeys(names))
 
     def set_control_state(self, state):
-        """Apply start or stop to the named flow profiles."""
-        if state.choice != state.TRAFFIC or state.traffic.choice != state.traffic.FLOW_TRANSMIT:
-            raise GenieTgnError('TRex STL OTG supports traffic transmit control only')
-        transmit = state.traffic.flow_transmit
+        """Control STL traffic, port links, and packet captures."""
+        try:
+            if state.choice == state.TRAFFIC and state.traffic.choice == state.traffic.FLOW_TRANSMIT:
+                self._transmit(state.traffic.flow_transmit)
+            elif state.choice == state.PORT and state.port.choice == state.port.CAPTURE:
+                self._capture_state(state.port.capture)
+            elif state.choice == state.PORT and state.port.choice == state.port.LINK:
+                self._link_state(state.port.link)
+            else:
+                raise GenieTgnError('TRex STL control supports flow transmission, port links, and captures')
+        except self.stl.TRexError as err:
+            raise GenieTgnError('Could not set TRex control state: {}'.format(err)) from err
+        return self.warning()
+
+    def _transmit(self, transmit):
         names = self._selected(transmit.flow_names, self._flows)
         profiles = {self._flows[name].profile for name in names}
         active = self._profiles_in_state('active')
+        if transmit.state == transmit.START:
+            paused = profiles & self._profiles_in_state('paused')
+            if paused:
+                self.client.resume(ports=sorted(paused))
+            if profiles - active:
+                self.client.start(ports=sorted(profiles - active))
+        elif transmit.state == transmit.STOP:
+            if profiles & active:
+                self.client.stop(ports=sorted(profiles & active))
+        elif transmit.state == transmit.PAUSE:
+            transmitting = profiles & self._profiles_in_state('transmitting')
+            if transmitting:
+                self.client.pause(ports=sorted(transmitting))
+        elif transmit.state == transmit.RESUME:
+            paused = profiles & self._profiles_in_state('paused')
+            if paused:
+                self.client.resume(ports=sorted(paused))
+        else:
+            raise GenieTgnError('Unsupported TRex flow transmit state: {}'.format(transmit.state))
+
+    def wait_on_traffic(self, ports=None, timeout=None):
+        """Wait for OTG flows on the selected transmit ports to finish."""
+        port_names = {index: name for name, index in self._ports.items()}
+        if isinstance(ports, (str, int)):
+            ports = [ports]
+        names = self._selected([port_names.get(port, str(port)) for port in ports or ()], self._ports)
+        profiles = {flow.profile for flow in self._flows.values() if flow.tx_name in names}
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while profiles and profiles & self._profiles_in_state('active'):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise GenieTgnError('Timed out waiting for TRex traffic on {}'.format(', '.join(names)))
+            time.sleep(0.01)
+
+    def _capture_state(self, capture):
+        names = self._selected(capture.port_names, self._ports)
+        if capture.state == capture.START:
+            for name in names:
+                self._captures.start(name, self._ports[name])
+        elif capture.state == capture.STOP:
+            for name in names:
+                self._captures.stop(name)
+        else:
+            raise GenieTgnError('Unsupported TRex capture state: {}'.format(capture.state))
+
+    def stop_captures(self):
+        self._captures.close()
+
+    def get_capture(self, request):
+        """Fetch a configured port's capture as PCAP bytes."""
+        name = self._selected([request.port_name], self._ports)[0]
+        packet_slice = None
+        if request.packets.choice == request.packets.SLICE:
+            initial = request.packets.slice.initial
+            offset = initial.start - 1
+            packet_slice = slice(offset, offset + initial.count)
         try:
-            if transmit.state == transmit.START:
-                if profiles - active:
-                    self.client.start(ports=sorted(profiles - active))
-            elif transmit.state == transmit.STOP:
-                if profiles & active:
-                    self.client.stop(ports=sorted(profiles & active))
-            else:
-                raise GenieTgnError('Unsupported TRex flow transmit state: {}'.format(transmit.state))
+            return self._captures.read(name, packet_slice)
         except self.stl.TRexError as err:
-            raise GenieTgnError('Could not {} TRex traffic: {}'.format(transmit.state, err)) from err
-        return self.warning()
+            raise GenieTgnError('Could not read TRex capture: {}'.format(err)) from err
+
+    def _link_state(self, request):
+        if request.state not in (request.UP, request.DOWN):
+            raise GenieTgnError('Unsupported TRex link state: {}'.format(request.state))
+        ports = [self._ports[name] for name in self._selected(request.port_names, self._ports)]
+        unsupported = [
+            port for port in ports if not self._use_linux(port)
+            and not self.client.get_port_attr(port).get('is_link_supported')
+        ]
+        if unsupported:
+            raise GenieTgnError('TRex cannot change the link on STL ports {}'.format(unsupported))
+        for port in ports:
+            previous = self._read_link(port)
+            if previous in ('up', 'down'):
+                self._initial_links.setdefault(port, previous)
+            self._set_link(port, request.state)
+
+    def _use_linux(self, port):
+        return self._linux_links is not None and port in self._linux_links.interfaces
+
+    def _read_link(self, port):
+        if self._use_linux(port):
+            return self._linux_links.get(port)
+        return self.client.get_port_attr(port).get('link', '').lower()
+
+    def _set_link(self, port, state):
+        if self._use_linux(port):
+            self._linux_links.set(port, state == 'up')
+        else:
+            self.client.set_port_attr(ports=[port], link_up=state == 'up')
+        deadline = time.monotonic() + self._link_timeout
+        while self._read_link(port) != state:
+            if time.monotonic() >= deadline:
+                raise GenieTgnError('TRex port {} did not reach link state {}'.format(port, state))
+            time.sleep(0.1)
+
+    def _restore_links(self, ports=None):
+        for port, state in list(self._initial_links.items()):
+            if ports is not None and port not in ports:
+                continue
+            try:
+                if self._read_link(port) != state:
+                    self._set_link(port, state)
+            except Exception as err:
+                log.warning('Could not restore TRex port %s link state: %s', port, err)
+            else:
+                del self._initial_links[port]
 
     @staticmethod
     def _counter(stats, field, port):
@@ -226,6 +369,7 @@ class TrexStlApi(snappi.Api):
         if not flows:
             return
         active = self._profiles_in_state('active')
+        paused = self._profiles_in_state('paused')
         counters = self.client.get_pgid_stats([flow.pg_id for flow in flows])['flow_stats']
         for flow in flows:
             row = counters.get(flow.pg_id, counters.get(str(flow.pg_id), {}))
@@ -236,7 +380,10 @@ class TrexStlApi(snappi.Api):
             metric = response.flow_metrics.add(name=flow.name)
             metric.port_tx = flow.tx_name
             metric.port_rx = flow.rx_name
-            metric.transmit = 'started' if flow.profile in active else 'stopped'
+            if flow.profile in paused:
+                metric.transmit = 'paused'
+            else:
+                metric.transmit = 'started' if flow.profile in active else 'stopped'
             metric.frames_tx = sent
             metric.frames_rx = received
             metric.bytes_tx = self._counter(row, 'tx_bytes', tx)
@@ -256,18 +403,19 @@ class TrexStlApi(snappi.Api):
             port = self._ports[name]
             row = stats[port]
             metric = response.port_metrics.add(name=name)
-            metric.location = str(port)
-            link = self.client.get_port_attr(port).get('link', '').lower()
+            values = {'location': str(port),
+                      'capture': 'started' if name in self._captures.active else 'stopped',
+                      'frames_tx': row['opackets'], 'frames_rx': row['ipackets'],
+                      'bytes_tx': row['obytes'], 'bytes_rx': row['ibytes'],
+                      'frames_tx_rate': row['tx_pps'], 'frames_rx_rate': row['rx_pps'],
+                      'bytes_tx_rate': row['tx_bps'] / 8.0, 'bytes_rx_rate': row['rx_bps'] / 8.0}
+            link = self._read_link(port)
             if link in ('up', 'down'):
-                metric.link = link
-            metric.frames_tx = row['opackets']
-            metric.frames_rx = row['ipackets']
-            metric.bytes_tx = row['obytes']
-            metric.bytes_rx = row['ibytes']
-            metric.frames_tx_rate = row['tx_pps']
-            metric.frames_rx_rate = row['rx_pps']
-            metric.bytes_tx_rate = row['tx_bps'] / 8.0
-            metric.bytes_rx_rate = row['rx_bps'] / 8.0
+                values['link'] = link
+            selected = set(request.column_names or ())
+            for field, value in values.items():
+                if not selected or field in selected:
+                    setattr(metric, field, value)
 
     def get_metrics(self, request):
         """Return statistics for configured flows or STL ports."""

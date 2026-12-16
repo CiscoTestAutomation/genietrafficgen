@@ -26,6 +26,7 @@ class TrexOtg(Otg):
 
     def _create_api(self):
         from .api import TrexStlApi
+        from .link import LinuxLinks
 
         try:
             address = urlsplit('//' + self.location)
@@ -35,19 +36,29 @@ class TrexOtg(Otg):
         if not address.hostname or any((address.path, address.username, address.query, address.fragment)):
             raise GenieTgnError('TRex location must be a hostname or host:port')
 
+        settings = self.connection_info.get('link_control')
+        optional = {}
+        if settings:
+            optional['linux_links'] = LinuxLinks(self.device.testbed, settings)
         return TrexStlApi(
             host=address.hostname,
             port=port or 4501,
             async_port=self.connection_info.get('async_port', 4500),
             timeout=self.timeout,
+            **optional,
         )
 
     def _close_api(self):
         self._api.close()
 
+    def wait_on_traffic(self, ports=None, timeout=None):
+        """Wait for OTG traffic on the named ports or STL port indexes."""
+        self._require_api().wait_on_traffic(ports, timeout)
+
     def _stop_applied_configuration(self, stop_max_time):
         if self._controller_has_flows:
             self.translation_engine.stop_traffic(max_time=stop_max_time)
+        self._api.stop_captures()
 
     def _start_applied_configuration(self, wait_time):
         # Take the baseline before sending finite bursts. The lab owns BIRD.

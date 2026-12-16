@@ -1,12 +1,15 @@
 """Exercise TRex OTG selection and the STL boundary without a server."""
 
+import struct
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from genie.harness.exceptions import GenieTgnError
 from genie.trafficgen.otg.trex.api import TrexStlApi
+from genie.trafficgen.otg.trex.capture import capture_options
 from genie.trafficgen.otg.trex.implementation import TrexOtg
+from genie.trafficgen.otg.trex.packet import Pattern, _transmit_mode
 from pyats.topology import loader
 
 
@@ -103,7 +106,7 @@ class TestTrexOtg(unittest.TestCase):
         self.connect()
         flow = self.add_flow()
         flow.tx_rx.port.rx_names = ['p0', 'p1']
-        with self.assertRaisesRegex(GenieTgnError, 'one configured Tx and one configured Rx'):
+        with self.assertRaisesRegex(GenieTgnError, 'for metrics, one configured Rx'):
             self.tgn.set_config(self.tgn.config)
         self.client.acquire.assert_not_called()
         self.client.add_streams.assert_not_called()
@@ -154,3 +157,116 @@ class TestTrexOtg(unittest.TestCase):
         self.client.remove_all_streams.assert_called_once_with(ports=[profile])
         self.client.disconnect.assert_called_once_with(stop_traffic=False, release_ports=True)
         self.client.reset.assert_not_called()
+
+    def test_pause_and_resume_nested_transmit_state(self):
+        self.connect()
+        self.add_flow()
+        self.client.get_pgid_stats.return_value = {'flow_stats': {}}
+        with patch('genie.trafficgen.otg.trex.api.build_stream', return_value=object()):
+            self.tgn.set_config(self.tgn.config)
+        profile = self.client.add_streams.call_args.kwargs['ports']
+        state = self.tgn.api.control_state()
+        state.traffic.flow_transmit.flow_names = ['flow']
+        state.traffic.flow_transmit.state = 'pause'
+        self.client.get_profiles_with_state.side_effect = (
+            lambda requested: [profile] if requested == 'transmitting' else []
+        )
+        self.tgn.set_state(state)
+        self.client.pause.assert_called_once_with(ports=[profile])
+        state.traffic.flow_transmit.state = 'resume'
+        self.client.get_profiles_with_state.side_effect = (
+            lambda requested: [profile] if requested == 'paused' else []
+        )
+        self.tgn.set_state(state)
+        self.client.resume.assert_called_once_with(ports=[profile])
+
+    def test_wait_on_traffic_only_waits_for_selected_transmit_ports(self):
+        self.connect()
+        self.add_flow()
+        self.client.get_pgid_stats.return_value = {'flow_stats': {}}
+        with patch('genie.trafficgen.otg.trex.api.build_stream', return_value=object()):
+            self.tgn.set_config(self.tgn.config)
+        profile = self.client.add_streams.call_args.kwargs['ports']
+        self.client.get_profiles_with_state.return_value = [profile]
+        self.tgn.wait_on_traffic(['p1'], timeout=0)
+        with self.assertRaisesRegex(GenieTgnError, 'Timed out'):
+            self.tgn.wait_on_traffic([0], timeout=0)
+        self.client.get_profiles_with_state.return_value = []
+        self.tgn.wait_on_traffic(timeout=0)
+
+    def test_capture_only_uses_requested_ports_and_repeated_reads(self):
+        self.connect()
+        capture = self.tgn.config.captures.add(name='sample', port_names=['p1'])
+        capture.filters.add().ipv4.protocol.value = '11'
+        self.tgn.set_config(self.tgn.config)
+        self.client.start_capture.return_value = {'id': 9}
+        self.client.stop_capture.side_effect = (
+            lambda _id, output: output.append({'ts': 0.5, 'binary': bytes(64)})
+        )
+        self.tgn.start_capture(['p1'])
+        args = self.client.start_capture.call_args.kwargs
+        self.assertEqual(args['rx_ports'], [1])
+        self.assertEqual(args['tx_ports'], [1])
+        self.assertIn('ip[9:1]', args['bpf_filter'])
+        self.tgn.stop_capture(['p1'])
+        request = self.tgn.api.capture_request()
+        request.port_name = 'p1'
+        first = self.tgn.api.get_capture(request)
+        self.assertEqual(struct.unpack_from('<I', first)[0], 0xa1b2c3d4)
+        self.assertEqual(len(first), 24 + 16 + 64)
+        self.assertEqual(first, self.tgn.api.get_capture(request))
+
+    def test_native_link_changes_are_verified_and_restored(self):
+        self.connect()
+        self.tgn.set_config(self.tgn.config)
+        links = {0: 'UP', 1: 'UP'}
+        self.client.get_port_attr.side_effect = (
+            lambda port: {'is_link_supported': True, 'link': links[port]}
+        )
+        self.client.set_port_attr.side_effect = (
+            lambda ports, link_up: links.update({port: 'UP' if link_up else 'DOWN' for port in ports})
+        )
+        state = self.tgn.api.control_state()
+        state.port.link.port_names = ['p0']
+        state.port.link.state = 'down'
+        self.tgn.set_state(state)
+        self.assertEqual(links, {0: 'DOWN', 1: 'UP'})
+        self.tgn.disconnect()
+        self.assertEqual(links, {0: 'UP', 1: 'UP'})
+
+
+class TestTrexFlowPatterns(unittest.TestCase):
+    def test_wrap_matches_the_configured_counter_step(self):
+        stl = Mock()
+        Pattern(92, 104, 4).flow_var(stl, 'size', 16)
+        args = stl.STLVmFlowVar.call_args.kwargs
+        self.assertEqual((args['min_value'], args['max_value'], args['step']), (92, 107, 4))
+        Pattern(64, 60, -2).flow_var(stl, 'ttl', 8)
+        args = stl.STLVmFlowVar.call_args.kwargs
+        self.assertEqual((args['min_value'], args['max_value'], args['step']), (59, 64, 2))
+
+    def test_multiburst_converts_nanoseconds_to_microseconds(self):
+        stl = Mock()
+        _transmit_mode(stl, {'duration': {'choice': 'burst', 'burst': {
+            'packets': 4, 'bursts': 3,
+            'inter_burst_gap': {'choice': 'nanoseconds', 'nanoseconds': 5000},
+        }}})
+        stl.STLTXMultiBurst.assert_called_once_with(pkts_per_burst=4, count=3, ibg=5, pps=1000)
+
+    def test_capture_filter_combines_vlan_and_ipv4(self):
+        result = capture_options([{'port_names': ['p1'], 'filters': [
+            {'choice': 'vlan', 'vlan': {'id': {'value': '07'}}},
+            {'choice': 'ipv4', 'ipv4': {'src': {
+                'value': 'c6336414', 'mask': 'fffffffd', 'negate': True,
+            }}},
+        ]}], {'p0': 0, 'p1': 1})
+        self.assertEqual(list(result), ['p1'])
+        self.assertIn('vlan and ip and not', result['p1'].bpf)
+        self.assertIn('ip[12:4] & 0xfffffffd', result['p1'].bpf)
+
+    def test_capture_filter_matches_zero_ipv6_words_without_a_full_mask(self):
+        result = capture_options([{'port_names': ['p1'], 'filters': [
+            {'choice': 'ipv6', 'ipv6': {'src': {'value': '20010db8000100000000000000000001'}}},
+        ]}], {'p1': 1})
+        self.assertIn('(ip6[16:4] = 0x0)', result['p1'].bpf)
+        self.assertNotIn('& 0xffffffff', result['p1'].bpf)
