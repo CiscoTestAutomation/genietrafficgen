@@ -12,6 +12,7 @@ import os
 import struct
 import tempfile
 import unittest
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ from genie.trafficgen.ixianative.implementation import IxiaNative
 from genie.trafficgen.ixiarestpy.implementation import IxiaRestPy
 from genie.trafficgen.otg.implementation import Otg, _count_pcap_frames
 from genie.trafficgen.otg.ixia import IxiaOtg
+from genie.trafficgen.otg.pcap import summarize_capture
 from genie.trafficgen.otg.ixia.compat import UNSUPPORTED
 
 TESTBED = os.path.join(os.path.dirname(__file__), 'testbed_otg.yaml')
@@ -244,6 +246,27 @@ class TestCaptureCompatibility(IxiaOtgTestCase):
         self.assertTrue(self.tgn.stop_packet_capture())
         self.assertNotIn('port1', self.tgn.engine.capturing_ports())
 
+    def test_stopped_capture_is_reused_for_summary_and_save(self):
+        self.tgn.enable_data_packet_capture('port1')
+        self.tgn.apply_traffic(wait_time=0)
+        self.tgn.start_capture(['port1'])
+        capture = TestPcapFrameCounting.pcapng(3)
+        with patch.object(self.tgn.api, 'get_capture', return_value=BytesIO(capture)) as fetch:
+            with self.assertLogs('genie.trafficgen.otg.implementation', level='INFO') as logs:
+                self.tgn.stop_capture(['port1'])
+            self.assertIn('control_window=', '\n'.join(logs.output))
+            self.assertIn('format=pcapng packets=3 captured_bytes=192', '\n'.join(logs.output))
+            summary = self.tgn.get_capture_summary('port1')
+            with tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, 'capture.pcap')
+                self.assertEqual(self.tgn.save_capture('port1', path), path)
+                self.assertEqual(self.tgn.get_capture_summary('port1', path), summary)
+                with open(path, 'rb') as capture_file:
+                    self.assertEqual(capture_file.read(), capture)
+            fetch.assert_called_once()
+        self.tgn.start_capture(['port1'])
+        self.assertEqual(self.tgn.get_capture_summary('port1')['packets'], 0)
+
     def test_capture_count_of_an_empty_capture(self):
         self.assertEqual(self.tgn.get_packet_capture_count('port1', 'data'), 0)
 
@@ -313,6 +336,35 @@ class TestPcapFrameCounting(unittest.TestCase):
 
     def test_empty_capture(self):
         self.assertEqual(self.count(b''), 0)
+
+    def test_summary_for_nanosecond_pcap(self):
+        header = struct.pack('>IHHIIII', 0xa1b23c4d, 2, 4, 0, 0, 65535, 1)
+        first = struct.pack('>IIII', 1, 250, 3, 20) + b'abc'
+        second = struct.pack('>IIII', 1, 450, 2, 20) + b'de'
+        summary = summarize_capture(BytesIO(header + first + second))
+        self.assertEqual(summary['packets'], 2)
+        self.assertEqual(summary['captured_bytes'], 5)
+        self.assertEqual(summary['packet_span_seconds'], 0.0000002)
+
+    def test_pcapng_summary_respects_interface_clock_and_simple_packet_blocks(self):
+        def block(kind, body):
+            length = 12 + len(body)
+            return struct.pack('>II', kind, length) + body + struct.pack('>I', length)
+
+        section = block(0x0a0d0d0a, struct.pack('>IHHq', 0x1a2b3c4d, 1, 0, -1))
+        clock = struct.pack('>HHB3xHHqHH', 9, 1, 0x8a, 14, 8, 5, 0, 0)
+        interface = block(1, struct.pack('>HHI', 1, 0, 3) + clock)
+        simple = block(3, struct.pack('>I', 6) + b'abc\x00')
+        enhanced = block(6, struct.pack('>IIIII', 0, 0, 1024, 3, 12) + b'def\x00')
+        old_packet = block(2, struct.pack('>HHIIII', 0, 0, 0, 1536, 3, 12) + b'ghi\x00')
+        summary = summarize_capture(BytesIO(section + interface + simple + enhanced + old_packet))
+
+        self.assertEqual(summary['format'], 'pcapng')
+        self.assertEqual(summary['packets'], 3)
+        self.assertEqual(summary['captured_bytes'], 9)
+        self.assertEqual(summary['first_packet_timestamp'], 6)
+        self.assertEqual(summary['last_packet_timestamp'], 6.5)
+        self.assertEqual(summary['packet_span_seconds'], 0.5)
 
     def test_unrecognised_container(self):
         with self.assertRaises(GenieTgnError):

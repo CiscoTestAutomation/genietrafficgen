@@ -26,6 +26,7 @@ DEFAULT_IPV4_HOST = '192.0.2.10'
 DEFAULT_IPV4_GATEWAY = '192.0.2.1'
 DEFAULT_IPV6_HOST = '2001:db8::2'
 DEFAULT_IPV6_GATEWAY = '2001:db8::1'
+TRAFFIC_LOG_ROW_LIMIT = 10
 
 
 class OtgTranslationEngine:
@@ -102,6 +103,7 @@ class OtgTranslationEngine:
         '''Pushes the in-memory configuration when it has pending edits.'''
         if self._config_dirty:
             self._api.set_config(self._config)
+            self.tgn._reset_capture_tracking()
             self._config_dirty = False
             self._sync_controller_flow_state()
 
@@ -627,6 +629,7 @@ class OtgTranslationEngine:
         flow.metrics.enable = False
 
         self._api.set_config(self._config)
+        self.tgn._reset_capture_tracking()
         self._config_dirty = False
         self._sync_controller_flow_state()
 
@@ -711,11 +714,85 @@ class OtgTranslationEngine:
             state.traffic.flow_transmit.flow_names = flow_names
 
         self._api.set_control_state(state)
+        self._log_started_flows(flow_names)
         self._clamp_baselines(flow_names)
 
         if wait_time and float(wait_time) > 0:
+            log.info('OTG traffic start post-delay: %ss (configured timer)', wait_time)
             time.sleep(float(wait_time))
         return True
+
+    def _log_started_flows(self, flow_names):
+        if not log.isEnabledFor(logging.INFO):
+            return
+        selected = set(flow_names or ())
+        flows = [flow for flow in self._config.flows
+                 if not selected or flow.name in selected]
+        table = PrettyTable(['Flow', 'Type', 'Tx', 'Rx', 'Headers', 'Rate',
+                             'Duration', 'Size (B)'])
+        table.align = 'l'
+        table.max_width = {'Flow': 24, 'Tx': 12, 'Rx': 12, 'Headers': 30,
+                           'Duration': 20, 'Size (B)': 20}
+        for flow in flows[:TRAFFIC_LOG_ROW_LIMIT]:
+            endpoints = flow.tx_rx
+            if endpoints.choice == 'port':
+                tx = [endpoints.port.tx_name]
+                rx = getattr(endpoints.port, 'rx_names', [])
+                if not rx and getattr(endpoints.port, 'rx_name', None):
+                    rx = [endpoints.port.rx_name]
+            else:
+                tx, rx = endpoints.device.tx_names, endpoints.device.rx_names
+            headers = [header['choice'] for header in flow.packet.serialize(encoding='dict')]
+            headers_text = ' / '.join(headers[:12]) + (' / ...' if len(headers) > 12 else '')
+            rate = flow.rate.choice
+            rate_text = 'n/a' if not rate else '{} {}'.format(
+                getattr(flow.rate, rate), '%' if rate == 'percentage' else rate)
+            tx_text, rx_text = (
+                ', '.join(name for name in names[:5] if name)
+                + (' +{}'.format(len(names) - 5) if len(names) > 5 else '') or 'n/a'
+                for names in (tx, rx)
+            )
+
+            size = flow.size.serialize(encoding='dict')
+            size_choice = size.get('choice')
+            size_value = size.get(size_choice)
+            if size_choice == 'increment':
+                size_value = '{start}-{end} step {step}'.format(**size_value)
+            elif size_choice == 'random':
+                size_value = '{min}-{max} random'.format(**size_value)
+
+            table.add_row([flow.name, endpoints.choice, tx_text, rx_text, headers_text,
+                           rate_text, self._flow_duration_label(flow.duration), size_value])
+        log.info('OTG traffic start accepted: flows=%d selection=%s\n%s',
+                 len(flows), 'explicit' if selected else 'all configured', table)
+        if len(flows) > TRAFFIC_LOG_ROW_LIMIT:
+            log.info('OTG traffic start: %d more flow definitions omitted',
+                     len(flows) - TRAFFIC_LOG_ROW_LIMIT)
+
+    @staticmethod
+    def _flow_duration_label(duration):
+        choice = duration.choice
+        if choice == 'fixed_packets':
+            return '{} packets'.format(duration.fixed_packets.packets)
+        if choice == 'fixed_seconds':
+            return '{} s'.format(duration.fixed_seconds.seconds)
+        if choice != 'burst':
+            return choice or 'n/a'
+
+        burst = duration.burst
+        label = '{} x {} packets'.format(getattr(burst, 'bursts', 1), burst.packets)
+        gap = getattr(burst, 'inter_burst_gap', None)
+        unit = getattr(gap, 'choice', None)
+        if unit == 'nanoseconds':
+            nanoseconds = gap.nanoseconds
+            if nanoseconds >= 1_000_000:
+                return '{}\nGap {:g} ms'.format(label, nanoseconds / 1_000_000)
+            if nanoseconds >= 1_000:
+                return '{}\nGap {:g} us'.format(label, nanoseconds / 1_000)
+            return '{}\nGap {:g} ns'.format(label, nanoseconds)
+        if unit:
+            return '{}\nGap {} {}'.format(label, getattr(gap, unit), unit)
+        return label
 
     def _clamp_baselines(self, flow_names=None):
         '''Lowers baselines for counters that restarted when traffic started.
@@ -768,7 +845,8 @@ class OtgTranslationEngine:
             if flow_names:
                 request.flow.flow_names = flow_names
             response = self._api.get_metrics(request)
-            pending = self._still_transmitting(response.flow_metrics, flow_names)
+            metrics = list(response.flow_metrics or ())
+            pending = self._still_transmitting(metrics, flow_names)
             if not pending:
                 break
             if time.time() >= deadline:
@@ -777,9 +855,53 @@ class OtgTranslationEngine:
                     '{f}'.format(t=max_time, f=', '.join(sorted(pending))))
             time.sleep(0.05)
 
+        self._log_stopped_flows(flow_names, metrics)
+
         if wait_time and float(wait_time) > 0:
             time.sleep(float(wait_time))
         return True
+
+    def _log_stopped_flows(self, flow_names, metrics):
+        if not log.isEnabledFor(logging.INFO):
+            return
+
+        names = flow_names or [flow.name for flow in getattr(self._config, 'flows', ())]
+        selected = set(flow_names or ())
+        metrics = [metric for metric in metrics if not selected or metric.name in selected]
+        reported = {metric.name for metric in metrics}
+        missing = [name for name in names if name not in reported]
+        columns = ['Flow', 'Tx', 'Rx', 'State', 'Tx frames', 'Rx frames',
+                   'Tx bytes', 'Rx bytes', 'Loss %']
+        fields = ['port_tx', 'port_rx', 'transmit', 'frames_tx', 'frames_rx',
+                  'bytes_tx', 'bytes_rx']
+        table = PrettyTable(columns)
+        table.align = 'l'
+        table.max_width = {'Flow': 24, 'Tx': 12, 'Rx': 12}
+        for column in columns[4:]:
+            table.align[column] = 'r'
+
+        for metric in metrics[:TRAFFIC_LOG_ROW_LIMIT]:
+            values = [getattr(metric, field, None) for field in fields]
+            loss = getattr(metric, 'loss', None)
+            if loss is None:
+                loss = getattr(metric, 'loss_percent', None)
+            table.add_row([metric.name] + [
+                'n/a' if value is None or value == '' else value for value in values
+            ] + ['n/a' if loss is None else '{:.4f}'.format(loss)])
+        for name in missing[:max(0, TRAFFIC_LOG_ROW_LIMIT - len(metrics))]:
+            table.add_row([name] + ['n/a'] * (len(columns) - 1))
+
+        total_rows = len(metrics) + len(missing)
+        if total_rows:
+            log.info('OTG traffic stop snapshot (controller totals): '
+                     'metric_rows=%d unreported_flows=%d selection=%s\n%s',
+                     len(metrics), len(missing),
+                     'explicit' if selected else 'all configured', table)
+        else:
+            log.info('OTG traffic stop snapshot: no flow metrics reported')
+        if total_rows > TRAFFIC_LOG_ROW_LIMIT:
+            log.info('OTG traffic stop: %d more snapshot rows omitted',
+                     total_rows - TRAFFIC_LOG_ROW_LIMIT)
 
     @staticmethod
     def _still_transmitting(metrics, flow_names=None):
@@ -812,6 +934,7 @@ class OtgTranslationEngine:
         if self._config is not None:
             self._config.flows.clear()
             self._api.set_config(self._config)
+            self.tgn._reset_capture_tracking()
             self._config_dirty = False
             self._sync_controller_flow_state()
 

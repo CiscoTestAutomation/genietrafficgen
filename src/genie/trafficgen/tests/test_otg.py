@@ -1043,10 +1043,17 @@ class TestTrafficControl(OtgTestCase):
         send.assert_called_once_with(wait_time=0)
 
     def test_start_traffic_targets_named_streams(self):
-        first = self.add_flow()
+        first = self.add_flow(flow_name='selected')
         second = self.add_flow(interface='port2', src_ip='10.1.2.2',
-                               dst_ip='10.1.1.2')
-        self.tgn.start_traffic(traffic_streams=[first])
+                               dst_ip='10.1.1.2', flow_name='other')
+        with self.assertLogs('genie.trafficgen.otg.translation', level='INFO') as logs:
+            self.tgn.start_traffic(traffic_streams=[first])
+        table = '\n'.join(logs.output)
+        self.assertIn('selection=explicit', table)
+        self.assertIn('| Flow', table)
+        self.assertIn('| Size (B)', table)
+        self.assertIn(first, table)
+        self.assertNotIn(second, table)
         time.sleep(0.2)
         stats = self.tgn.get_stats(view='Flow Statistics')
         self.assertGreater(stats[first]['Tx Frames'], 0)
@@ -1108,6 +1115,34 @@ class TestTrafficControl(OtgTestCase):
 
         breach = engine._check_rate(metric, 0, 100.0, 80.0, 5)
         self.assertTrue(any('rate diff' in entry for entry in breach), breach)
+
+    def test_stop_logs_the_final_poll_with_unreported_flows(self):
+        first = self.add_flow(flow_name='selected')
+        second = self.add_flow(interface='port2', src_ip='10.1.2.2',
+                               dst_ip='10.1.1.2', flow_name='unreported')
+        self.tgn.apply_traffic(wait_time=0)
+        busy = SimpleNamespace(name=first, transmit='started', frames_tx=90)
+        final = SimpleNamespace(
+            name=first, port_tx='port1', port_rx='port2', transmit='stopped',
+            frames_tx=100, frames_rx=95, bytes_tx=12800, bytes_rx=12160, loss=5.0)
+        ignored = SimpleNamespace(name='other', transmit='started', frames_tx=40)
+        responses = [
+            SimpleNamespace(flow_metrics=[busy]),
+            SimpleNamespace(flow_metrics=[final, ignored]),
+        ]
+        with patch.object(self.tgn.api, 'get_metrics', side_effect=responses) as poll:
+            with self.assertLogs('genie.trafficgen.otg.translation', level='INFO') as logs:
+                self.assertTrue(self.tgn.stop_traffic(traffic_streams=[first, second]))
+        self.assertEqual(poll.call_count, 2)
+        table = '\n'.join(logs.output)
+        self.assertIn('controller totals', table)
+        self.assertIn('metric_rows=1 unreported_flows=1 selection=explicit', table)
+        self.assertNotIn('other', table)
+        rows = [[cell.strip() for cell in line.strip('|').split('|')]
+                for line in table.splitlines() if line.startswith('|')]
+        self.assertEqual(rows[1], [first, 'port1', 'port2', 'stopped',
+                                   '100', '95', '12800', '12160', '5.0000'])
+        self.assertEqual(rows[2], [second] + ['n/a'] * 8)
 
     def test_stop_does_not_wait_on_a_flow_that_never_sent(self):
         """Some backends read transmit state off the counters and call any

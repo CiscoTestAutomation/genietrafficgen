@@ -616,7 +616,8 @@ Supported APIs
     "``verify_bgp_sessions``", "Waits for sessions to be up or down, optionally for End-of-RIB"
     "``set_bgp_peer_state``", "Brings named peers up or down without a configuration push"
     "``start_capture`` / ``stop_capture``", "Per-port capture control; every port by default"
-    "``save_capture``", "Writes a port's capture to a ``.pcap`` file"
+    "``save_capture``", "Writes a port's capture to a file and logs its summary"
+    "``get_capture_summary``", "Returns and logs metadata from a port or a saved PCAP or PCAPNG file"
 
 Emulated BGP needs a controller that supports it; it is not simulated by
 ``transport: mock``.
@@ -656,6 +657,42 @@ the intended change applies to every protocol on the controller.
 
 These carry the ``ixianative`` names and signatures and are implemented once,
 so every OTG backend answers them. See `Migrating from ixianative`_.
+
+Capture and traffic logs
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+``start_capture()`` logs the OTG ports and configured locations. It also
+logs the capture format, overwrite setting, snapshot size, and filter
+header types when a capture configuration is present. ``start_traffic()``
+logs a table of configured flows with their endpoints, protocol headers,
+rate, duration, and frame size.
+
+``stop_traffic()`` logs a snapshot from the final flow-metrics poll after
+issuing the stop command. It includes the reported transmit state, Tx and Rx
+frame and byte counters, and loss percentage. The values are controller
+totals. Fields the controller does not report, including metrics from some
+flows with metrics disabled, appear as ``n/a``. Both tables show up to ten
+rows and report how many additional rows were omitted.
+
+After ``stop_capture()`` succeeds, the ``control_window`` shows the time from
+the successful start call to the stop request. The capture summary shows
+the number of packets present in the returned file, the packet data size,
+the file size, and the time between the earliest and latest timestamped
+packets. A capture without packet timestamps has no packet span. Captures
+are summarized per port, and the stopped result is reused by later
+summary or full save calls in the same capture session. Restarting capture
+on that port, replacing the OTG configuration, or disconnecting releases
+the temporary snapshot.
+
+``get_capture_summary(port_name, path=None)`` logs those fields and returns
+them with the first and last packet timestamps in Unix seconds. A local
+``path`` reads an existing PCAP or PCAPNG file. The summary scans record
+headers and produces one log line regardless of packet count.
+
+``save_capture(port_name, path=None, start=None, count=None)`` optionally
+uses the OTG capture slice request. Supply both positive integers. Packet
+indices are one-based, so ``start=2, count=2`` requests packets 2 and 3.
+Slice support depends on the SDK and controller.
 
 .. _Migrating from ixianative:
 
@@ -849,3 +886,196 @@ an explanation rather than falling back to a controller that is not there.
 ``send_arp()``, ``send_ns()``, ``start_all_protocols()`` and
 ``create_genie_statistics_view()`` are overridden directly when a backend
 drives them differently.
+
+TRex Stateless
+---------------
+
+Set the testbed's device to ``os: otg`` and ``platform: trex`` to use the
+TRex STL Python client directly. Start TRex in stateless mode and make the
+matching official TRex client's ``automation/trex_control_plane/interactive``
+directory and its dependencies available to the pyATS Python interpreter.
+The client uses TRex's STL command port (4501) and asynchronous event port
+(4500). Both can be overridden in the connection.
+
+.. code-block:: yaml
+
+    devices:
+        trex:
+            type: tgn
+            os: otg
+            platform: trex
+            connections:
+                tgn:
+                    class: genie.trafficgen.TrafficGen
+                    ip: 192.0.2.100
+                    port: 4501
+                    async_port: 4500
+    topology:
+        trex:
+            interfaces:
+                port1:
+                    type: ethernet
+                    location: '0'
+                port2:
+                    type: ethernet
+                    location: '1'
+
+Port locations are STL port indexes. Ports without a location use the
+remaining STL ports in order. A port-bound flow needs one Tx port. Supply
+one Rx port and enable metrics to collect per-flow receive counters. For
+routed traffic, set the Ethernet destination to the next-hop MAC or configure
+the next hop on the STL port.
+
+To resolve the destination MAC while loading the configuration, declare OTG
+devices with Ethernet connections to the STL ports and use the IP interface
+names as the flow endpoints. For this IPv4 example, with ``p0`` and ``p1`` already in
+``config.ports``:
+
+.. code-block:: python
+
+    for port, address, gateway, mac in (
+        ('p0', '192.0.2.2', '192.0.2.1', '02:00:00:00:00:02'),
+        ('p1', '192.0.2.6', '192.0.2.5', '02:00:00:00:00:06'),
+    ):
+        device = config.devices.add(name=port + '-host')
+        ethernet = device.ethernets.add(name=port + '-eth', mac=mac)
+        ethernet.connection.port_name = port
+        ethernet.ipv4_addresses.add(
+            name=port + '-ipv4', address=address, prefix=30, gateway=gateway,
+        )
+
+    flow = config.flows.add(name='routed')
+    flow.tx_rx.device.tx_names = ['p0-ipv4']
+    flow.tx_rx.device.rx_names = ['p1-ipv4']
+    flow.packet.ethernet().ipv4().udp()
+    flow.size.fixed = 128
+    flow.rate.pps = 500
+    flow.duration.fixed_packets.packets = 1000
+    flow.metrics.enable = True
+    tgn.set_config(config)
+    tgn.start_traffic()
+
+**Default destination MAC for IP device flows:** the backend resolves it
+when the configuration is applied, using ARP for IPv4 and `Neighbor Discovery
+<https://datatracker.ietf.org/doc/html/rfc4861#section-7.2>`_ for IPv6.
+Leaving ``ethernet.dst`` unset and setting it to ``auto`` are equivalent. The backend queries the
+receive endpoint for an on-link flow and the transmit endpoint's gateway for
+a routed flow. An unresolved next hop fails the configuration before the new
+streams are installed. Reapplying the configuration resolves the address again.
+
+**Manual destination MAC:** set ``ethernet.dst`` to a fixed value in the
+flow. That value takes precedence over automatic resolution and over the gateway MAC. For
+example:
+
+.. code-block:: yaml
+
+    - choice: ethernet
+      ethernet:
+        dst: {choice: value, value: '02:00:00:00:00:01'}
+
+A static ``gateway_mac`` with ``choice: value`` on the transmit IP
+interface also skips lookup for routed flows that leave ``ethernet.dst`` unset
+or select ``auto``.
+
+This supports untagged IPv4 and IPv6 flows with one transmit and one receive
+endpoint from the same address family. The endpoints describe flow addresses
+and the identity used to send ARP requests or Neighbor Solicitations. They
+do not configure a persistent neighbor responder, run BGP, or change the STL port mode.
+The receiving side should already be configured to accept the traffic.
+
+**IPv6 example:** use ``ipv6_addresses`` and reference those interfaces in
+``tx_rx.device``. A link-local gateway is resolved on the transmit port,
+so the same gateway address can be used on separate links. To add IPv6 to the
+preceding configuration, insert the following before ``tgn.set_config(config)``:
+
+.. code-block:: python
+
+    for device, address in zip(config.devices, ('2001:db8:10::2', '2001:db8:20::2')):
+        port = device.ethernets[0].connection.port_name
+        device.ethernets[0].ipv6_addresses.add(
+            name=port + '-ipv6', address=address, prefix=64, gateway='fe80::1',
+        )
+
+    flow = config.flows.add(name='routed-ipv6')
+    flow.tx_rx.device.tx_names = ['p0-ipv6']
+    flow.tx_rx.device.rx_names = ['p1-ipv6']
+    flow.packet.ethernet().ipv6().udp()
+    flow.size.fixed = 128
+    flow.duration.fixed_packets.packets = 1000
+    flow.metrics.enable = True
+
+The backend builds Ethernet, VLAN, IPv4, IPv6, UDP, TCP, GRE, VXLAN, ARP,
+ICMP echo, ICMPv6 echo and custom byte headers. Supported fields accept
+fixed values, lists, increments and decrements. IPv6 address counters stay
+within their starting /64. Counters up to 32 bits can cross the field boundary
+once per sequence. MAC counters that cross a field boundary support up to
+65,535 values. Frame sizes may be fixed, incrementing or random. A variable
+frame size supplies the IPv4, IPv6 and UDP length fields.
+ICMPv4 and GRE checksum generation uses the initial frame. Use fixed data in
+the checksummed portion of these headers when a valid checksum is required.
+Transmission may be continuous, a fixed packet count, or a sequence of
+bursts with the interval specified in microseconds or nanoseconds.
+For example, the following adds and starts a fixed IPv4 burst using ports
+populated from the testbed.
+
+.. code-block:: python
+
+    from pyats.topology import loader
+
+    tgn = loader.load('testbed.yaml').devices['trex'].instantiate(via='tgn')
+    tgn.connect()
+    try:
+        config = tgn.config
+        flow = config.flows.add(name='udp-burst')
+        flow.tx_rx.port.tx_name = 'port1'
+        flow.tx_rx.port.rx_names = ['port2']
+        ethernet = flow.packet.ethernet()[-1]
+        ethernet.src.value = '02:00:00:00:01:01'
+        ethernet.dst.value = '02:00:00:00:01:02'
+        ipv4 = flow.packet.ipv4()[-1]
+        ipv4.src.value = '198.51.100.1'
+        ipv4.dst.value = '203.0.113.1'
+        flow.packet.udp()
+        flow.size.fixed = 128
+        flow.rate.pps = 1000
+        flow.duration.fixed_packets.packets = 1000
+        flow.metrics.enable = True
+        tgn.set_config(config)
+        tgn.start_traffic()
+        tgn.wait_on_traffic(timeout=30)
+    finally:
+        tgn.disconnect()
+
+Use ``set_state()`` with the OTG ``traffic.flow_transmit`` state to start, stop,
+pause, or resume named flows. STL can pause and resume continuous flows.
+``wait_on_traffic()`` waits for the flows on the selected transmit ports, or
+on every configured port by default. It accepts OTG port names and STL
+indexes. The wait polls the STL client every 10 milliseconds until no
+selected profiles remain active, including paused profiles. The optional
+timeout is a deadline. The log reports the initial active count, whether
+the selection was already idle, and the elapsed wait.
+
+Configure captures under ``captures`` with the relevant ``port_names`` and any
+Ethernet, VLAN, IPv4 or IPv6 filters. ``start_capture()``, ``stop_capture()`` and
+``save_capture()`` operate on the named ports. TRex captures up to 1,000 frames
+per port. Use PCAP and, optionally, a per-frame snapshot length.
+
+Use the OTG ``port.link`` state to change a port's link. On a virtual TRex
+server whose STL driver cannot change a link, configure a separate pyATS
+management device for the Linux host and add the following under the TRex
+connection. The management session must be able to run ``ip link`` with
+administrative privileges.
+
+.. code-block:: yaml
+
+    link_control:
+        device: trex-host
+        via: cli
+        interfaces:
+            '0': eth1
+            '1': eth2
+
+Configure BGP and neighbor resolution independently on routed setups that use
+BIRD. The TRex backend handles STL data-plane flows. Port acquisition uses
+existing ownership rules, and cleanup restores changed links and removes the
+profiles and captures created by the connection.
