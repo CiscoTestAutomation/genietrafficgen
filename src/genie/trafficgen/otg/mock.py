@@ -41,6 +41,9 @@ class OtgList(list):
         super().__init__()
         self._item_factory = item_factory
 
+    def serialize(self, encoding='dict'):
+        return _serialize([item.to_dict() for item in self], encoding)
+
     def add(self, **kwargs):
         if self._item_factory is None:
             raise TypeError('No item factory provided for OtgList')
@@ -312,6 +315,9 @@ class PacketHeaders(list):
 
     def to_dict(self):
         return [h.to_dict() for h in self]
+
+    def serialize(self, encoding='dict'):
+        return _serialize(self.to_dict(), encoding)
 
 
 class FlowPort:

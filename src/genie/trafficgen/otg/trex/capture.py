@@ -1,5 +1,6 @@
 """Translate OTG capture settings to per-port TRex BPF captures."""
 
+import logging
 import struct
 import time
 from dataclasses import dataclass
@@ -7,6 +8,8 @@ from dataclasses import dataclass
 from genie.harness.exceptions import GenieTgnError
 
 from .packet import HEADERS
+
+log = logging.getLogger(__name__)
 
 FRAME_LIMIT = 1000
 FILTER_FIELDS = {
@@ -107,6 +110,8 @@ class Captures:
 
     def start(self, name, port):
         if name in self.active:
+            log.info('TRex capture already active: port=%s STL port=%s capture_id=%s',
+                     name, port, self.active[name])
             return
         options = self.options.get(name, CaptureOptions())
         capture = self.client.start_capture(
@@ -117,6 +122,11 @@ class Captures:
         self.active[name] = capture['id']
         self.records[name] = []
         self.started[name] = time.time()
+        log.info(
+            'TRex capture started: port=%s STL port=%s capture_id=%s direction=RX+TX '
+            'mode=%s packet_limit=%d snapshot_bytes=%s bpf_filter=%s',
+            name, port, capture['id'], 'cyclic' if options.overwrite else 'fixed', FRAME_LIMIT,
+            options.snaplen or 'full', options.bpf or 'none')
 
     def stop(self, name):
         if name in self.active:

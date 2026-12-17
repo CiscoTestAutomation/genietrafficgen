@@ -13,6 +13,7 @@ import snappi
 from genie.harness.exceptions import GenieTgnError
 
 from .capture import Captures, capture_options
+from .neighbor import ip_endpoints, prepare_device_flow, resolve_arp, resolve_nd
 from .packet import build_stream
 
 log = logging.getLogger(__name__)
@@ -125,11 +126,8 @@ class TrexStlApi(snappi.Api):
         return {name: ports[name] for name in names}
 
     @staticmethod
-    def _endpoints(flow, ports):
-        tx_rx = flow['tx_rx']
-        if tx_rx['choice'] != 'port':
-            raise GenieTgnError('TRex flow {} must use port endpoints'.format(flow['name']))
-        port = tx_rx['port']
+    def _port_endpoints(flow, ports):
+        port = flow['tx_rx']['port']
         tx = port['tx_name']
         rx = port.get('rx_names') or ([port['rx_name']] if port.get('rx_name') else [])
         if (tx not in ports or len(rx) > 1 or (rx and rx[0] not in ports)
@@ -139,9 +137,10 @@ class TrexStlApi(snappi.Api):
             )
         return tx, rx[0] if rx else None
 
-    def _build_flows(self, config, ports):
+    def _build_flows(self, config, ports, endpoints):
         flows = {}
         streams = {}
+        pending_resolution = {}
         occupied = self.client.get_active_pgids()
         used_ids = set(occupied.get('flow_stats', ())) | set(occupied.get('latency', ()))
         used_ids.update(flow.pg_id for flow in self._flows.values())
@@ -154,7 +153,11 @@ class TrexStlApi(snappi.Api):
             name = flow['name']
             if name in flows:
                 raise GenieTgnError('Duplicate TRex flow name: {}'.format(name))
-            tx, rx = self._endpoints(flow, ports)
+            request = None
+            if flow['tx_rx']['choice'] == 'device':
+                tx, rx, flow, request = prepare_device_flow(flow, endpoints)
+            else:
+                tx, rx = self._port_endpoints(flow, ports)
             if flow.get('egress_packet') or flow.get('payload'):
                 raise GenieTgnError('TRex flow {} requires fixed packet headers'.format(name))
             metrics = flow.get('metrics', {})
@@ -166,19 +169,33 @@ class TrexStlApi(snappi.Api):
                 raise GenieTgnError('No TRex packet group IDs remain for flow metrics')
             profile = '{}.otg_{}_{}'.format(ports[tx], profile_prefix, index)
             flows[name] = Flow(name, profile, tx, rx, pg_id)
-            streams[profile] = build_stream(self.stl, flow, pg_id)
-        return flows, streams
+            if request is None:
+                streams[profile] = build_stream(self.stl, flow, pg_id)
+            else:
+                pending_resolution[profile] = (request, flow, pg_id)
+        return flows, streams, pending_resolution
+
+    def _resolve_flow_streams(self, pending_resolution, ports):
+        resolved = {}
+        for profile, (request, flow, pg_id) in pending_resolution.items():
+            if request not in resolved:
+                resolve = resolve_arp if request.target.version == 4 else resolve_nd
+                resolved[request] = resolve(self.client, ports[request.port], request)
+            # prepare_device_flow already copied the packet headers used here.
+            flow['packet'][0]['ethernet']['dst'] = {'choice': 'value', 'value': resolved[request]}
+            yield profile, build_stream(self.stl, flow, pg_id)
 
     def set_config(self, config):
-        """Validate the full configuration before acquiring ports or staging streams."""
+        """Prepare flows, resolve next hops, and install the new streams."""
         data = config.serialize(config.DICT)
         unsupported = sorted(key for key, value in data.items()
-                             if value and key not in ('ports', 'flows', 'captures'))
+                             if value and key not in ('ports', 'flows', 'captures', 'devices'))
         if unsupported:
             raise GenieTgnError('Unsupported TRex OTG configuration sections: {}'.format(', '.join(unsupported)))
         ports = self._port_map(data)
         captures = capture_options(data.get('captures', []), ports)
-        flows, streams = self._build_flows(data, ports)
+        endpoints = ip_endpoints(data.get('devices', []), ports)
+        flows, streams, pending_resolution = self._build_flows(data, ports, endpoints)
         if self._profiles & self._profiles_in_state('active'):
             raise GenieTgnError('Stop the existing TRex flows before replacing the OTG configuration')
         if self._captures.active:
@@ -191,9 +208,13 @@ class TrexStlApi(snappi.Api):
             if new_ports:
                 self.client.acquire(ports=sorted(new_ports), force=False)
                 self._owned_ports.update(new_ports)
+            streams.update(self._resolve_flow_streams(pending_resolution, ports))
             for profile, stream in streams.items():
                 self.client.add_streams(stream, ports=profile)
                 self._profiles.add(profile)
+        except GenieTgnError:
+            self._rollback_install(old_profiles, new_ports)
+            raise
         except self.stl.TRexError as err:
             self._rollback_install(old_profiles, new_ports)
             raise GenieTgnError('Could not install the OTG configuration on TRex: {}'.format(err)) from err
@@ -277,12 +298,29 @@ class TrexStlApi(snappi.Api):
         if isinstance(ports, (str, int)):
             ports = [ports]
         names = self._selected([port_names.get(port, str(port)) for port in ports or ()], self._ports)
-        profiles = {flow.profile for flow in self._flows.values() if flow.tx_name in names}
-        deadline = None if timeout is None else time.monotonic() + timeout
-        while profiles and profiles & self._profiles_in_state('active'):
+        flows = {flow.profile: flow.name for flow in self._flows.values() if flow.tx_name in names}
+        interval = 0.01
+        started = time.monotonic()
+        deadline = None if timeout is None else started + timeout
+        active = flows.keys() & self._profiles_in_state('active') if flows else set()
+        initially_active = len(active)
+        log.info(
+            'TRex traffic wait: tx_ports=%s eligible_flows=%d initially_active=%d '
+            'criterion=no active STL profiles (including paused) poll_interval=%ss timeout=%s',
+            ', '.join(names), len(flows), initially_active, interval,
+            'none' if timeout is None else '{}s'.format(timeout))
+        while active:
             if deadline is not None and time.monotonic() >= deadline:
-                raise GenieTgnError('Timed out waiting for TRex traffic on {}'.format(', '.join(names)))
-            time.sleep(0.01)
+                raise GenieTgnError(
+                    'Timed out waiting for TRex traffic on {} after {:.3f}s '
+                    '({} active flows: {})'.format(
+                        ', '.join(names), time.monotonic() - started, len(active),
+                        ', '.join(sorted(flows[profile] for profile in active)[:10])))
+            time.sleep(interval)
+            active = flows.keys() & self._profiles_in_state('active')
+        log.info('TRex traffic wait complete: tx_ports=%s elapsed=%.3fs active=0 result=%s',
+                 ', '.join(names), time.monotonic() - started,
+                 'completed during wait' if initially_active else 'already idle')
 
     def _capture_state(self, capture):
         names = self._selected(capture.port_names, self._ports)

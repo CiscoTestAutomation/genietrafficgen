@@ -2,6 +2,7 @@
 
 import struct
 import unittest
+from ipaddress import IPv6Address
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,6 +10,7 @@ from genie.harness.exceptions import GenieTgnError
 from genie.trafficgen.otg.trex.api import TrexStlApi
 from genie.trafficgen.otg.trex.capture import capture_options
 from genie.trafficgen.otg.trex.implementation import TrexOtg
+from genie.trafficgen.otg.trex.neighbor import NeighborRequest, resolve_nd
 from genie.trafficgen.otg.trex.packet import Pattern, _transmit_mode
 from pyats.topology import loader
 
@@ -35,6 +37,7 @@ class TestTrexOtg(unittest.TestCase):
         self.client = Mock()
         self.client.get_all_ports.return_value = [0, 1]
         self.client.get_active_pgids.return_value = {'flow_stats': [], 'latency': []}
+        self.client.get_pgid_stats.return_value = {'flow_stats': {}}
         self.client.get_profiles_with_state.return_value = []
         self.client.get_acquired_ports.return_value = []
         factory = Mock(return_value=self.client)
@@ -56,6 +59,136 @@ class TestTrexOtg(unittest.TestCase):
         flow.tx_rx.port.rx_names = ['p1']
         flow.metrics.enable = True
         return flow
+
+    def add_ipv4_devices(self):
+        for port, host, gateway, mac in (
+            ('p0', '192.0.2.2', '192.0.2.1', '02:00:00:00:00:02'),
+            ('p1', '192.0.2.6', '192.0.2.5', '02:00:00:00:00:06'),
+        ):
+            device = self.tgn.config.devices.add(name=port + '-host')
+            ethernet = device.ethernets.add(name=port + '-eth', mac=mac)
+            ethernet.connection.port_name = port
+            ethernet.ipv4_addresses.add(name=port + '-ipv4', address=host, prefix=30, gateway=gateway)
+
+    def add_ipv6_devices(self):
+        for port, host, mac in (
+            ('p0', '2001:db8:10::2', '02:00:00:00:00:02'),
+            ('p1', '2001:db8:20::2', '02:00:00:00:00:06'),
+        ):
+            device = self.tgn.config.devices.add(name=port + '-host6')
+            ethernet = device.ethernets.add(name=port + '-eth6', mac=mac)
+            ethernet.connection.port_name = port
+            ethernet.ipv6_addresses.add(name=port + '-ipv6', address=host, prefix=64, gateway='fe80::1')
+
+    def add_device_flow(self, name, family='ipv4', tx='p0', rx='p1'):
+        flow = self.tgn.config.flows.add(name=name)
+        flow.tx_rx.device.tx_names = [tx + '-' + family]
+        flow.tx_rx.device.rx_names = [rx + '-' + family]
+        getattr(flow.packet.ethernet(), family)().udp()
+        flow.metrics.enable = True
+        return flow
+
+    def test_device_flows_resolve_an_unset_or_auto_destination_once(self):
+        self.connect()
+        self.add_ipv4_devices()
+        self.add_device_flow('unset')
+        self.add_device_flow('auto').packet[0].dst.choice = 'auto'
+        before = self.tgn.config.serialize('dict')
+        with (patch('genie.trafficgen.otg.trex.api.resolve_arp', return_value='02:00:00:00:00:01') as arp,
+              patch('genie.trafficgen.otg.trex.api.build_stream', return_value=object()) as build):
+            self.tgn.set_config(self.tgn.config)
+
+        arp.assert_called_once()
+        client, port, request = arp.call_args.args
+        self.assertIs(client, self.client)
+        self.assertEqual((port, str(request.source), str(request.target)), (0, '192.0.2.2', '192.0.2.1'))
+        self.assertEqual(len(build.call_args_list), 2)
+        for call in build.call_args_list:
+            packet = call.args[1]['packet']
+            self.assertEqual(packet[0]['ethernet']['src']['value'], '02:00:00:00:00:02')
+            self.assertEqual(packet[0]['ethernet']['dst']['value'], '02:00:00:00:00:01')
+            self.assertEqual(packet[1]['ipv4']['dst']['value'], '192.0.2.6')
+        self.assertEqual(self.tgn.get_config().serialize('dict'), before)
+
+    def test_manual_destination_takes_precedence_over_static_gateway_mac(self):
+        self.connect()
+        self.add_ipv4_devices()
+        self.tgn.config.devices[0].ethernets[0].ipv4_addresses[0].gateway_mac.value = '02:00:00:00:00:01'
+        self.add_device_flow('gateway')
+        self.add_device_flow('manual').packet[0].dst.value = '02:00:00:00:00:09'
+        with (patch('genie.trafficgen.otg.trex.api.resolve_arp') as arp,
+              patch('genie.trafficgen.otg.trex.api.build_stream', return_value=object()) as build):
+            self.tgn.set_config(self.tgn.config)
+
+        arp.assert_not_called()
+        macs = [call.args[1]['packet'][0]['ethernet']['dst']['value'] for call in build.call_args_list]
+        self.assertEqual(macs, ['02:00:00:00:00:01', '02:00:00:00:00:09'])
+
+    def test_arp_failure_releases_new_ports_without_installing_streams(self):
+        self.connect()
+        self.add_ipv4_devices()
+        self.add_device_flow('unresolved')
+        self.client.get_acquired_ports.return_value = [0, 1]
+        error = GenieTgnError('TRex ARP timed out')
+        with patch('genie.trafficgen.otg.trex.api.resolve_arp', side_effect=error):
+            with self.assertRaisesRegex(GenieTgnError, 'ARP timed out'):
+                self.tgn.set_config(self.tgn.config)
+        self.client.add_streams.assert_not_called()
+        self.client.release.assert_called_once_with(ports=[0, 1])
+        self.assertEqual(len(self.tgn.get_config().flows), 0)
+
+    def test_ipv6_resolves_same_link_local_gateway_by_port_and_preserves_manual_mac(self):
+        self.connect()
+        self.add_ipv6_devices()
+        self.add_device_flow('default', 'ipv6')
+        self.add_device_flow('auto', 'ipv6', tx='p1', rx='p0').packet[0].dst.choice = 'auto'
+        self.add_device_flow('manual', 'ipv6').packet[0].dst.value = '02:00:00:00:00:09'
+        with (patch('genie.trafficgen.otg.trex.api.resolve_nd', side_effect=[
+                  '02:00:00:00:00:01', '02:00:00:00:00:05']) as nd,
+              patch('genie.trafficgen.otg.trex.api.resolve_arp') as arp,
+              patch('genie.trafficgen.otg.trex.api.build_stream', return_value=object()) as build):
+            self.tgn.set_config(self.tgn.config)
+
+        arp.assert_not_called()
+        self.assertEqual([(call.args[1], str(call.args[2].target)) for call in nd.call_args_list], [
+            (0, 'fe80::1'), (1, 'fe80::1'),
+        ])
+        flows = {call.args[1]['name']: call.args[1]['packet'] for call in build.call_args_list}
+        self.assertEqual(flows['default'][0]['ethernet']['dst']['value'], '02:00:00:00:00:01')
+        self.assertEqual(flows['auto'][0]['ethernet']['dst']['value'], '02:00:00:00:00:05')
+        self.assertEqual(flows['manual'][0]['ethernet']['dst']['value'], '02:00:00:00:00:09')
+        self.assertEqual(flows['default'][1]['ipv6']['dst']['value'], '2001:db8:20::2')
+
+    def test_ipv6_resolution_uses_solicited_node_multicast_and_validates_advertisement(self):
+        from scapy.layers.inet6 import (
+            ICMPv6ND_NA, ICMPv6ND_NS, ICMPv6NDOptDstLLAddr, ICMPv6NDOptSrcLLAddr, IPv6, in6_chksum,
+        )
+        from scapy.layers.l2 import Ether
+
+        source_mac, gateway_mac = '02:00:00:00:00:02', '02:00:00:00:00:01'
+        request = NeighborRequest('p0', IPv6Address('2001:db8:10::2'), source_mac, IPv6Address('fe80::1:2345'))
+        reply = (Ether(src=gateway_mac, dst=source_mac)
+                 / IPv6(src=str(request.target), dst=str(request.source), hlim=255)
+                 / ICMPv6ND_NA(tgt=str(request.target), S=1) / ICMPv6NDOptDstLLAddr(lladdr=gateway_mac))
+        bad_hop_limit = reply.copy()
+        bad_hop_limit[IPv6].hlim = 64
+        bad_hop_limit[ICMPv6NDOptDstLLAddr].lladdr = '02:00:00:00:00:07'
+        bad_checksum = reply.copy()
+        bad_checksum[ICMPv6ND_NA].cksum = 0
+        bad_checksum[ICMPv6NDOptDstLLAddr].lladdr = '02:00:00:00:00:08'
+        self.client.start_capture.return_value = {'id': 9}
+
+        def fetch(_capture_id, frames, **_):
+            frames.extend({'binary': bytes(frame)} for frame in (bad_hop_limit, bad_checksum, reply))
+
+        self.client.fetch_capture_packets.side_effect = fetch
+        self.assertEqual(resolve_nd(self.client, 0, request), gateway_mac)
+        sent = Ether(bytes(self.client.push_packets.call_args.args[0]))
+        self.assertEqual((sent.dst, sent[IPv6].dst, sent[IPv6].hlim), ('33:33:ff:01:23:45', 'ff02::1:ff01:2345', 255))
+        self.assertEqual(sent[ICMPv6ND_NS].tgt, str(request.target))
+        self.assertEqual(sent[ICMPv6NDOptSrcLLAddr].lladdr, source_mac)
+        self.assertEqual(in6_chksum(58, sent[ICMPv6ND_NS], bytes(sent[ICMPv6ND_NS])), 0)
+        self.client.stop_capture.assert_called_once_with(9)
 
     def test_public_connection_selects_stl(self):
         self.assertIsInstance(self.tgn, TrexOtg)
@@ -191,8 +324,17 @@ class TestTrexOtg(unittest.TestCase):
         self.tgn.wait_on_traffic(['p1'], timeout=0)
         with self.assertRaisesRegex(GenieTgnError, 'Timed out'):
             self.tgn.wait_on_traffic([0], timeout=0)
+        self.client.get_profiles_with_state.side_effect = [[profile], []]
+        with self.assertLogs('genie.trafficgen.otg.trex.api', level='INFO') as logs:
+            self.tgn.wait_on_traffic(timeout=1)
+        self.assertIn('initially_active=1', logs.output[0])
+        self.assertIn('criterion=no active STL profiles (including paused)', logs.output[0])
+        self.assertIn('result=completed during wait', logs.output[1])
+        self.client.get_profiles_with_state.side_effect = None
         self.client.get_profiles_with_state.return_value = []
-        self.tgn.wait_on_traffic(timeout=0)
+        with self.assertLogs('genie.trafficgen.otg.trex.api', level='INFO') as logs:
+            self.tgn.wait_on_traffic(timeout=0)
+        self.assertIn('result=already idle', logs.output[1])
 
     def test_capture_only_uses_requested_ports_and_repeated_reads(self):
         self.connect()

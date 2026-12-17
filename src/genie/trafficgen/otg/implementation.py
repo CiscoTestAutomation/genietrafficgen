@@ -19,11 +19,12 @@ import importlib
 import json
 import os
 import re
-import struct
 import time
 import logging
 import math
+from io import BytesIO
 from shutil import copyfile
+from tempfile import TemporaryDirectory
 from urllib.parse import quote, urlparse
 
 import yaml
@@ -44,6 +45,7 @@ from genie.trafficgen.ixnetwork import (
 )
 
 from genie.trafficgen.otg.mock import MockOtgApi
+from genie.trafficgen.otg.pcap import summarize_capture
 from genie.trafficgen.otg.translation import OtgTranslationEngine
 
 log = logging.getLogger(__name__)
@@ -253,6 +255,8 @@ class Otg(TrafficGen):
         self._api = None
         self._config = None
         self._traffic_streams = []
+        self._capture_started = {}
+        self._stopped_capture_dir = None
         self._flow_baselines = {}
         self._port_baselines = {}
         self._config_dirty = False
@@ -557,6 +561,7 @@ class Otg(TrafficGen):
             self._api = None
             self._config = None
             self._traffic_streams = []
+            self._reset_capture_tracking()
             self._flow_baselines = {}
             self._port_baselines = {}
             self._config_dirty = False
@@ -605,6 +610,7 @@ class Otg(TrafficGen):
         self._config_dirty = True
         return self._config
 
+    @BaseConnection.locked
     def set_config(self, config):
         '''Push a declarative OTG configuration to the controller
 
@@ -616,6 +622,7 @@ class Otg(TrafficGen):
             config = self._deserialize_config(config)
 
         api.set_config(config)
+        self._reset_capture_tracking()
         self._config = config
         self._traffic_streams = [f.name for f in getattr(config, 'flows', [])]
         self._config_dirty = False
@@ -642,14 +649,24 @@ class Otg(TrafficGen):
         built.deserialize(request)
         return built
 
+    @BaseConnection.locked
     def set_state(self, state):
         '''Push an OTG control state (traffic, protocol or port)
 
         Accepts a control state object, a dict, or a JSON/YAML string.
         '''
         api = self._require_api()
-        return api.set_control_state(
-            self._request_object(api.control_state, state))
+        state = self._request_object(api.control_state, state)
+        if state.choice == state.PORT and state.port.choice == state.port.CAPTURE:
+            requested = time.monotonic()
+            result = api.set_control_state(state)
+            capture = state.port.capture
+            if capture.state == capture.START:
+                self._record_capture_start(capture.port_names)
+            elif capture.state == capture.STOP:
+                self._record_capture_stop(capture.port_names, requested)
+            return result
+        return api.set_control_state(state)
 
     def get_metrics(self, request):
         '''Retrieve typed OTG metrics for a metrics request
@@ -701,6 +718,7 @@ class Otg(TrafficGen):
         '''Resolve IPv6 neighbors for all emulated devices'''
         return self.translation_engine.send_ns(*args, **kwargs)
 
+    @BaseConnection.locked
     def start_traffic(self, *args, **kwargs):
         '''Start transmitting configured traffic streams'''
         if self._traffic_operation_is_noop('start traffic'):
@@ -1293,49 +1311,163 @@ class Otg(TrafficGen):
     # -------------------------------------------------------------------------
 
     def _capture_state(self, port_names, state):
-        api = self._require_api()
-        control = api.control_state()
+        control = self._require_api().control_state()
         control.choice = control.PORT
         control.port.choice = control.port.CAPTURE
         control.port.capture.state = state
         if port_names:
             control.port.capture.port_names = list(port_names)
-        api.set_control_state(control)
+        self.set_state(control)
 
+    def _reset_capture_tracking(self):
+        self._capture_started.clear()
+        if self._stopped_capture_dir is not None:
+            self._stopped_capture_dir.cleanup()
+            self._stopped_capture_dir = None
+
+    def _capture_snapshot(self, port_name):
+        if self._stopped_capture_dir is None:
+            return None
+        path = _artifact_path(self._stopped_capture_dir.name, '{p}.pcap', p=port_name)
+        return path if os.path.isfile(path) else None
+
+    def _selected_capture_ports(self, port_names):
+        ports = {port.name: port.location for port in getattr(self._config, 'ports', ())}
+        selected = port_names or list(ports)
+        return {name: ports.get(name) for name in selected}
+
+    @BaseConnection.locked
     def start_capture(self, port_names=None):
         '''Start the OTG captures of the given ports (default: all).'''
-        self._capture_state(port_names, 'start')
+        self._capture_state(self._capture_ports(port_names), 'start')
 
+    def _record_capture_start(self, port_names):
+        started = time.monotonic()
+        for name, location in self._selected_capture_ports(port_names).items():
+            self._capture_started.setdefault(name, started)
+            snapshot = self._capture_snapshot(name)
+            if snapshot is not None:
+                os.remove(snapshot)
+            captures = [
+                capture for capture in getattr(self._config, 'captures', ())
+                if not capture.port_names or name in capture.port_names
+            ]
+            log.info('OTG capture start accepted: port=%s location=%s controller=%s',
+                     name, location or 'unspecified', self.location)
+            for capture in captures:
+                filters = [item['choice'] for item in capture.filters.serialize(encoding='dict')]
+                log.info(
+                    'OTG capture configuration: port=%s name=%s format=%s overwrite=%s '
+                    'snapshot_bytes=%s filter_headers=%s',
+                    name, capture.name, capture.format, capture.overwrite,
+                    capture.packet_size or 'backend default',
+                    ', '.join(filters[:10]) + (' (more)' if len(filters) > 10 else '') or 'none')
+
+    @BaseConnection.locked
     def stop_capture(self, port_names=None):
-        '''Stop the OTG captures of the given ports (default: all).'''
-        self._capture_state(port_names, 'stop')
+        '''Stop the named OTG captures and report retained packets where available.'''
+        self._capture_state(self._capture_ports(port_names), 'stop')
 
-    def save_capture(self, port_name, path=None):
-        '''Fetch the capture of a port and write it to a file.
+    def _record_capture_stop(self, port_names, stop_requested):
+        for name in self._selected_capture_ports(port_names):
+            started = self._capture_started.pop(name, None)
+            elapsed = 'unknown' if started is None else '{:.3f}s'.format(stop_requested - started)
+            log.info('OTG capture stop accepted: port=%s control_window=%s', name, elapsed)
+            try:
+                snapshot = self._capture_snapshot(name)
+                if snapshot is None:
+                    # A controller may release capture resources on retrieval.
+                    # Keep the stopped result for later summary and save calls.
+                    if started is None:
+                        continue
+                    data = self._capture_bytes(name)
+                    if self._stopped_capture_dir is None:
+                        self._stopped_capture_dir = TemporaryDirectory(prefix='genie-otg-capture-')
+                    snapshot = _artifact_path(self._stopped_capture_dir.name, '{p}.pcap', p=name)
+                    try:
+                        with open(snapshot, 'wb') as capture_file:
+                            capture_file.write(data)
+                    except OSError:
+                        if os.path.isfile(snapshot):
+                            os.remove(snapshot)
+                        raise
+                    finally:
+                        del data
+                with open(snapshot, 'rb') as capture_file:
+                    summary = summarize_capture(capture_file)
+            except Exception as err:
+                # The control operation has already succeeded. Some controllers
+                # cannot return capture data for every stopped port.
+                log.warning('OTG stopped capture summary unavailable: port=%s (%s)', name, err)
+            else:
+                self._log_capture_summary('stopped', name, summary)
 
-        Args:
-            port_name ('str'): OTG port name
-            path ('str'): destination; default: the pyATS runinfo directory
-                          (or the current directory) as
-                          ``<device>-<port>.pcap``
-        Returns:
-            the path of the written file
+    @staticmethod
+    def _log_capture_summary(action, port_name, summary):
+        span = summary['packet_span_seconds']
+        log.info(
+            'OTG capture summary (%s): port=%s format=%s packets=%d captured_bytes=%d '
+            'file_bytes=%d packet_span=%s',
+            action, port_name, summary['format'] or 'empty', summary['packets'],
+            summary['captured_bytes'], summary['file_bytes'],
+            'unavailable' if span is None else '{:.9f}s'.format(span))
+
+    @BaseConnection.locked
+    def get_capture_summary(self, port_name, path=None):
+        '''Log and return capture metadata for an OTG port or a saved capture.
+
+        With path omitted, use the stopped capture or read the controller.
+        A saved PCAP/PCAPNG path is read locally.
+        Packet timestamps are Unix seconds. The span covers the earliest to
+        latest timestamped packet and is None when none have timestamps.
         '''
-        api = self._require_api()
-        request = api.capture_request()
-        request.port_name = port_name
-        data = api.get_capture(request)
-        if hasattr(data, 'read'):
-            data = data.read()
+        if path is None:
+            path = self._capture_snapshot(port_name)
+        if path is None:
+            summary = summarize_capture(BytesIO(self._capture_bytes(port_name)))
+        else:
+            with open(path, 'rb') as capture_file:
+                summary = summarize_capture(capture_file)
+        self._log_capture_summary('requested', port_name, summary)
+        return summary
+
+    @BaseConnection.locked
+    def save_capture(self, port_name, path=None, *, start=None, count=None):
+        '''Fetch a capture, write it to a local file, and log one summary.
+
+        The default path is <device>-<port>.pcap in the pyATS runinfo
+        directory or current directory. With both start (one-based) and
+        count specified, request a slice from a controller that supports
+        the OTG capture slice model. Return the written path.
+        '''
+        if start is not None or count is not None:
+            if not all(type(value) is int and value > 0 for value in (start, count)):
+                raise GenieTgnError('Capture slice requires positive integers for start and count')
+        self._require_api()
+        snapshot = self._capture_snapshot(port_name) if start is None else None
         if path is None:
             path = _artifact_path(
                 getattr(runtime, 'directory', None) or '.',
                 '{d}-{p}.pcap', d=getattr(self.device, 'name', 'tgn'),
                 p=port_name)
-        with open(path, 'wb') as capture_file:
-            capture_file.write(data)
+        if snapshot is None:
+            data = self._capture_bytes(port_name, start=start, count=count)
+            with open(path, 'wb') as capture_file:
+                capture_file.write(data)
+        else:
+            copyfile(snapshot, path)
         log.info('Capture of port %s saved to %s (%d bytes)', port_name, path,
-                 len(data))
+                 os.path.getsize(path))
+        if start is not None:
+            log.info('OTG capture slice requested: port=%s first_packet=%d count=%d',
+                     port_name, start, count)
+        try:
+            with open(path, 'rb') as capture_file:
+                summary = summarize_capture(capture_file)
+        except (GenieTgnError, OSError) as err:
+            log.warning('OTG saved capture summary unavailable: port=%s (%s)', port_name, err)
+        else:
+            self._log_capture_summary('saved', port_name, summary)
         return path
 
     # -------------------------------------------------------------------------
@@ -1468,10 +1600,20 @@ class Otg(TrafficGen):
                 'Unable to stop packet capture: {}'.format(err)) from err
         return True
 
-    def _capture_bytes(self, port_name):
+    def _capture_bytes(self, port_name, *, start=None, count=None):
         api = self._require_api()
+        if start is None:
+            snapshot = self._capture_snapshot(port_name)
+            if snapshot is not None:
+                with open(snapshot, 'rb') as capture_file:
+                    return capture_file.read()
         request = api.capture_request()
         request.port_name = port_name
+        if start is not None:
+            if not hasattr(request, 'packets'):
+                raise GenieTgnError('The installed OTG client does not support capture slices')
+            request.packets.slice.initial.start = start
+            request.packets.slice.initial.count = count
         data = api.get_capture(request)
         if hasattr(data, 'read'):
             data = data.read()
@@ -2888,51 +3030,6 @@ def _is_windows_path(path):
     return bool(re.match(r'^[A-Za-z]:[\\/]', str(path))) or '\\' in str(path)
 
 
-# A controller returns a capture as a file, not as a count, so the frames
-# have to be counted here. Both container formats appear in practice:
-# snappi-ixnetwork rewrites a 'pcap' request to pcapng, while other
-# controllers return classic pcap.
-_PCAP_MAGICS = {b'\xd4\xc3\xb2\xa1': '<', b'\x4d\x3c\xb2\xa1': '<',
-                b'\xa1\xb2\xc3\xd4': '>', b'\xa1\xb2\x3c\x4d': '>'}
-_PCAPNG_SHB = b'\x0a\x0d\x0d\x0a'
-_PCAPNG_PACKET_BLOCKS = (0x00000006, 0x00000003)
-
-
 def _count_pcap_frames(data):
-    '''Number of captured frames in a classic pcap or pcapng capture.'''
-    if not data:
-        return 0
-    if data[:4] in _PCAP_MAGICS:
-        return _count_classic_pcap_frames(data)
-    if data[:4] == _PCAPNG_SHB:
-        return _count_pcapng_frames(data)
-    raise GenieTgnError(
-        'Capture is neither pcap nor pcapng (first bytes {!r})'.format(
-            bytes(data[:4])))
-
-
-def _count_classic_pcap_frames(data):
-    endian = _PCAP_MAGICS[data[:4]]
-    count, offset = 0, 24
-    while offset + 16 <= len(data):
-        captured = struct.unpack_from(endian + 'I', data, offset + 8)[0]
-        offset += 16 + captured
-        count += 1
-    return count
-
-
-def _count_pcapng_frames(data):
-    # Section headers carry the byte order of every block that follows.
-    endian, count, offset = '<', 0, 0
-    while offset + 12 <= len(data):
-        if data[offset:offset + 4] == _PCAPNG_SHB:
-            endian = '>' if data[offset + 8:offset + 12] == \
-                b'\x1a\x2b\x3c\x4d' else '<'
-        block_type = struct.unpack_from(endian + 'I', data, offset)[0]
-        length = struct.unpack_from(endian + 'I', data, offset + 4)[0]
-        if length < 12:
-            break
-        if block_type in _PCAPNG_PACKET_BLOCKS:
-            count += 1
-        offset += length
-    return count
+    '''Number of captured frames in a classic PCAP or PCAPNG capture.'''
+    return summarize_capture(BytesIO(data))['packets']
